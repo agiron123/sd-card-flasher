@@ -54,7 +54,45 @@ function listDrives() {
   return new Promise((resolve, reject) => {
     const drives = [];
     
-    if (process.platform === 'darwin') {
+    if (process.platform === 'win32') {
+      // Windows: use wmic to get drive info
+      exec('wmic logicaldisk get Caption,Size,DriveType,VolumeName /format:csv', (error, stdout) => {
+        if (error) {
+          log.error('wmic error:', error);
+          resolve([]);
+          return;
+        }
+        
+        try {
+          const lines = stdout.split('\n').filter(line => line.trim());
+          // Skip header line
+          for (let i = 1; i < lines.length; i++) {
+            const parts = lines[i].split(',');
+            if (parts.length >= 4) {
+              const caption = parts[1]?.trim(); // e.g., "C:"
+              const driveType = parseInt(parts[2]?.trim() || '0');
+              const size = parseInt(parts[3]?.trim() || '0');
+              const volumeName = parts[4]?.trim() || '';
+              
+              // DriveType: 2=Removable, 3=Local, 4=Network, 5=CD-ROM
+              // We want removable drives (SD cards, USB) - Type 2
+              if (caption && (driveType === 2 || driveType === 3)) {
+                drives.push({
+                  device: `\\\\.\\${caption}`,  // Windows device path
+                  name: volumeName || caption,
+                  size: size,
+                  mountpoint: caption + '\\',
+                  platform: 'windows'
+                });
+              }
+            }
+          }
+        } catch (e) {
+          log.error('Parse error:', e);
+        }
+        resolve(drives);
+      });
+    } else if (process.platform === 'darwin') {
       // macOS: use diskutil
       exec('diskutil list -plist external physical', (error, stdout) => {
         if (error) {
@@ -139,7 +177,40 @@ function listDrives() {
 // Get detailed drive info
 function getDriveInfo(devicePath) {
   return new Promise((resolve, reject) => {
-    if (process.platform === 'darwin') {
+    if (process.platform === 'win32') {
+      // Windows: extract drive letter from device path
+      const driveLetter = devicePath.replace(/\\\\\.\\/, '').replace(/\\$/, '');
+      exec(`wmic logicaldisk where "Caption='${driveLetter}'" get Size,FileSystem,FreeSpace,VolumeName /format:csv`, (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        
+        try {
+          const lines = stdout.split('\n').filter(line => line.trim());
+          if (lines.length >= 2) {
+            const parts = lines[1].split(',');
+            const size = parseInt(parts[1]?.trim() || '0');
+            const freeSpace = parseInt(parts[2]?.trim() || '0');
+            const filesystem = parts[3]?.trim() || 'Unknown';
+            const volumeName = parts[4]?.trim() || '';
+            
+            resolve({
+              device: devicePath,
+              name: volumeName || driveLetter,
+              size: size,
+              freeSpace: freeSpace,
+              mountpoint: driveLetter + '\\',
+              filesystem: filesystem
+            });
+          } else {
+            resolve({ device: devicePath, name: driveLetter, size: 0 });
+          }
+        } catch (e) {
+          reject(e);
+        }
+      });
+    } else if (process.platform === 'darwin') {
       exec(`diskutil info "${devicePath}"`, (error, stdout) => {
         if (error) {
           reject(error);
@@ -173,30 +244,127 @@ function readDisk(source, destination, progressCallback) {
   return new Promise((resolve, reject) => {
     log.info(`Reading ${source} to ${destination}`);
     
-    const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress'];
-    
-    if (process.platform === 'darwin') {
-      // macOS dd needs different syntax
-      args.push('conv=sparse');
+    if (process.platform === 'win32') {
+      // Windows: use dd if available, otherwise use PowerShell
+      // First try dd (if installed via Chocolatey or Git Bash)
+      const useDd = spawn('where', ['dd']);
+      
+      useDd.on('close', (code) => {
+        if (code === 0) {
+          // dd is available, use it
+          const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress'];
+          const dd = spawn('dd', args);
+          
+          dd.stderr.on('data', (data) => {
+            const output = data.toString();
+            log.info('dd output:', output);
+            progressCallback(output);
+          });
+          
+          dd.on('close', (code) => {
+            if (code === 0) {
+              resolve();
+            } else {
+              reject(new Error(`dd exited with code ${code}`));
+            }
+          });
+          
+          dd.on('error', reject);
+        } else {
+          // dd not available, try PowerShell
+          log.info('dd not found, trying PowerShell...');
+          readDiskPowerShell(source, destination, progressCallback)
+            .then(resolve)
+            .catch(reject);
+        }
+      });
+    } else {
+      // macOS/Linux: use dd
+      const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress'];
+      
+      if (process.platform === 'darwin') {
+        args.push('conv=sparse');
+      }
+      
+      const dd = spawn('dd', args);
+      
+      dd.stderr.on('data', (data) => {
+        const output = data.toString();
+        log.info('dd output:', output);
+        progressCallback(output);
+      });
+      
+      dd.on('close', (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`dd exited with code ${code}`));
+        }
+      });
+      
+      dd.on('error', reject);
     }
+  });
+}
+
+// PowerShell-based disk read for Windows
+function readDiskPowerShell(source, destination, progressCallback) {
+  return new Promise((resolve, reject) => {
+    // Convert \\.\E: to device path
+    const devicePath = source.replace(/\\\\\./, '\\\\.\\PHYSICALDRIVE');
+    const driveLetter = source.replace(/\\\\\.\\/, '').replace(/\\$/, '');
     
-    const dd = spawn('dd', args);
+    log.info(`PowerShell: Reading ${devicePath} to ${destination}`);
     
-    dd.stderr.on('data', (data) => {
+    const ps = spawn('powershell.exe', [
+      '-NoProfile',
+      '-Command',
+      `
+      $source = '${devicePath}'
+      $dest = '${destination}'
+      $size = (Get-Disk -Number $source.Replace('\\\\.\\PHYSICALDRIVE','')).Size
+      $blockSize = 4MB
+      $buffer = New-Object byte[] $blockSize
+      $stream = [System.IO.File]::Create($dest)
+      $disk = Get-Disk -Number $source.Replace('\\\\.\\PHYSICALDRIVE','')
+      $reader = New-Object System.IO.FileStream($source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+      $total = 0
+      $bytesRead = 0
+      do {
+        $bytesRead = $reader.Read($buffer, 0, $blockSize)
+        if ($bytesRead -gt 0) {
+          $stream.Write($buffer, 0, $bytesRead)
+          $total += $bytesRead
+          $percent = [math]::Round(($total / $size) * 100)
+          Write-Output "Progress: $percent% ($total / $size bytes)"
+        }
+      } while ($bytesRead -gt 0)
+      $reader.Close()
+      $stream.Close()
+      Write-Output "Complete"
+      `
+    ]);
+    
+    ps.stdout.on('data', (data) => {
       const output = data.toString();
-      log.info('dd output:', output);
+      log.info('PowerShell:', output);
       progressCallback(output);
     });
     
-    dd.on('close', (code) => {
+    ps.stderr.on('data', (data) => {
+      const output = data.toString();
+      log.error('PowerShell error:', output);
+    });
+    
+    ps.on('close', (code) => {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`dd exited with code ${code}`));
+        reject(new Error(`PowerShell exited with code ${code}`));
       }
     });
     
-    dd.on('error', reject);
+    ps.on('error', reject);
   });
 }
 
@@ -205,25 +373,126 @@ function writeDisk(source, destination, progressCallback) {
   return new Promise((resolve, reject) => {
     log.info(`Writing ${source} to ${destination}`);
     
-    const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress', 'conv=sync'];
+    if (process.platform === 'win32') {
+      // Windows: check for dd first
+      const useDd = spawn('where', ['dd']);
+      
+      useDd.on('close', (code) => {
+        if (code === 0) {
+          const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress', 'conv=sync'];
+          const dd = spawn('dd', args);
+          
+          dd.stderr.on('data', (data) => {
+            const output = data.toString();
+            log.info('dd output:', output);
+            progressCallback(output);
+          });
+          
+          dd.on('close', (code) => {
+            if (code === 0) {
+              resolve();
+            } else {
+              reject(new Error(`dd exited with code ${code}`));
+            }
+          });
+          
+          dd.on('error', reject);
+        } else {
+          // dd not available, try PowerShell
+          log.info('dd not found, trying PowerShell...');
+          writeDiskPowerShell(source, destination, progressCallback)
+            .then(resolve)
+            .catch(reject);
+        }
+      });
+    } else {
+      // macOS/Linux: use dd
+      const args = ['if=' + source, 'of=' + destination, 'bs=4M', 'status=progress', 'conv=sync'];
+      
+      const dd = spawn('dd', args);
+      
+      dd.stderr.on('data', (data) => {
+        const output = data.toString();
+        log.info('dd output:', output);
+        progressCallback(output);
+      });
+      
+      dd.on('close', (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`dd exited with code ${code}`));
+        }
+      });
+      
+      dd.on('error', reject);
+    }
+  });
+}
+
+// PowerShell-based disk write for Windows
+function writeDiskPowerShell(source, destination, progressCallback) {
+  return new Promise((resolve, reject) => {
+    // Convert \\.\E: to device path or use physical drive number
+    let targetPath = destination;
+    if (destination.match(/^[A-Z]:/i)) {
+      // It's a drive letter, convert to physical device
+      const driveLetter = destination.charAt(0);
+      targetPath = `\\\\.\\PhysicalDrive${driveLetter}`;
+    }
     
-    const dd = spawn('dd', args);
+    log.info(`PowerShell: Writing ${source} to ${targetPath}`);
     
-    dd.stderr.on('data', (data) => {
+    const ps = spawn('powershell.exe', [
+      '-NoProfile',
+      '-Command',
+      `
+      $source = '${source}'
+      $dest = '${targetPath}'
+      $fileInfo = Get-Item $source
+      $size = $fileInfo.Length
+      $blockSize = 4MB
+      $buffer = New-Object byte[] $blockSize
+      $stream = [System.IO.File]::OpenRead($source)
+      $writer = New-Object System.IO.FileStream($dest, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Write)
+      $total = 0
+      $bytesRead = 0
+      do {
+        $bytesRead = $stream.Read($buffer, 0, $blockSize)
+        if ($bytesRead -gt 0) {
+          $writer.Write($buffer, 0, $bytesRead)
+          $total += $bytesRead
+          $percent = [math]::Round(($total / $size) * 100)
+          Write-Output "Progress: $percent% ($total / $size bytes)"
+        }
+      } while ($bytesRead -gt 0)
+      $stream.Close()
+      $writer.Flush()
+      $writer.Close()
+      Write-Output "Complete"
+      `
+    ]);
+    
+    ps.stdout.on('data', (data) => {
       const output = data.toString();
-      log.info('dd output:', output);
+      log.info('PowerShell:', output);
       progressCallback(output);
     });
     
-    dd.on('close', (code) => {
+    ps.stderr.on('data', (data) => {
+      const output = data.toString();
+      log.error('PowerShell error:', output);
+    });
+    
+    ps.on('close', (code) => {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`dd exited with code ${code}`));
+        reject(new Error(`PowerShell exited with code ${code}`));
       }
     });
     
-    dd.on('error', reject);
+    ps.on('error', reject);
   });
 }
 
