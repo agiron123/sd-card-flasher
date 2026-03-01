@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'">
+  <title>SD Card Flasher</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>💾 SD Card Flasher</h1>
+      <div class="mode-toggle">
+        <button id="mode-read" class="mode-btn active">Read (SD → IMG)</button>
+        <button id="mode-write" class="mode-btn">Write (IMG → SD)</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel" id="source-panel">
+        <h2>Select Source</h2>
+        
+        <div class="drive-list" id="drive-list">
+          <div class="loading">Detecting drives...</div>
+        </div>
+        
+        <button id="refresh-drives" class="btn secondary">🔄 Refresh Drives</button>
+      </section>
+
+      <section class="panel" id="destination-panel">
+        <h2>Select Destination</h2>
+        
+        <div class="destination-input">
+          <input type="text" id="destination-path" placeholder="Select destination folder..." readonly>
+          <button id="browse-destination" class="btn secondary">Browse</button>
+        </div>
+        
+        <div class="image-name">
+          <label for="image-name">Image name:</label>
+          <input type="text" id="image-name" placeholder="my-sd-card" value="sd-card-backup">
+        </div>
+      </section>
+
+      <section class="panel warning-panel" id="warning-panel" style="display: none;">
+        <div class="warning">
+          ⚠️ <strong>Warning:</strong> All data on the target drive will be erased!
+        </div>
+      </section>
+
+      <section class="panel progress-panel" id="progress-panel" style="display: none;">
+        <h2>Progress</h2>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        <div class="progress-text" id="progress-text">Ready</div>
+        <div class="progress-speed" id="progress-speed"></div>
+      </section>
+
+      <section class="actions">
+        <button id="start-btn" class="btn primary" disabled>Start</button>
+      </section>
+    </main>
+
+    <footer>
+      <span id="status">Ready</span>
+    </footer>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
